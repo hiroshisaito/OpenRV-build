@@ -109,12 +109,13 @@ $tmp = 'C:\_rvtmp'
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $env:TMP = $tmp; $env:TEMP = $tmp; $env:TMPDIR = $tmp
 
-# CPython PCbuild が VisualStudioVersion 18.0 で v140 にフォールバックするのを防ぐ。
-# CMake 生成の .vcxproj は明示的に PlatformToolset を書くので影響を受けない。
-# VS2026 のプラットフォームツールセットは v180(v143 ではない。コンテナの
-# MSBuild\Microsoft\VC 配下が v180 であることを確認済み)。CPython PCbuild が
-# VisualStudioVersion 18.0 で v140 にフォールバックするのを、この env で v180 に上書き。
-$env:PlatformToolset = 'v180'
+# ツールセット方針:
+#  - CMake 生成プロジェクト(imgui/OpenEXR 等): CMake が既定で v180 を書く + 14.50(14.51無効化済み)。
+#  - CPython の PCbuild: v180 は CPython の import 順序(python.props を Cpp.Default.props より
+#    先に読む)と噛み合わず _ToolsetFound=false で MSB8020 になる。実機と同じく **v143**
+#    (= VS2022 ツールセット + MSVC 14.44)を python.props パッチで使わせる(下の dependencies
+#    リカバリで注入)。そのため $env:PlatformToolset はあえて設定しない(設定すると CPython の
+#    python.props v143 と競合し得る。CMake 側は既定 v180 で問題ない)。
 
 # MSVC バージョンピン留め: VS2026 既定は最新の 14.51 だが、Qt 6.5.3 のヘッダが使う
 # stdext を 14.51 が削除しており非互換(imgui 等のコンパイルが C2065 で失敗)。
@@ -135,7 +136,7 @@ if ($v1450) {
 #  PATH はイメージの ENV で設定済み)
 Write-Host "RUSTUP_TOOLCHAIN          = $env:RUSTUP_TOOLCHAIN"
 Write-Host "CMAKE_POLICY_VERSION_MIN. = $env:CMAKE_POLICY_VERSION_MINIMUM"
-Write-Host "PlatformToolset           = $env:PlatformToolset"
+Write-Host "CPython toolset           = v143 (python.props 注入)"
 Write-Host "TMP                       = $env:TMP"
 
 # ---------------------------------------------------------------------------
@@ -211,7 +212,7 @@ function Patch-PythonProps([string]$path) {
   if ($content -match "VisualStudioVersion[^<]*18\.0") { return $false } # 既にパッチ済み
   $inject = @'
   <PropertyGroup Condition="'$(VisualStudioVersion)' == '18.0'">
-    <PlatformToolset>v180</PlatformToolset>
+    <PlatformToolset>v143</PlatformToolset>
   </PropertyGroup>
 </Project>
 '@
