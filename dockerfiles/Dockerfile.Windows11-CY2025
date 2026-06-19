@@ -65,6 +65,7 @@ RUN $u = 'https://aka.ms/vs/{0}/vs_buildtools.exe' -f $env:VS_CHANNEL; `
       '--quiet','--wait','--norestart','--nocache', `
       '--add','Microsoft.VisualStudio.Workload.VCTools', `
       '--add','Microsoft.VisualStudio.Component.VC.Tools.x86.x64', `
+      '--add','Microsoft.VisualStudio.Component.VC.14.50.18.0.x86.x64', `
       '--add','Microsoft.VisualStudio.Component.Windows11SDK.22621', `
       '--add','Microsoft.VisualStudio.Component.VC.ATL', `
       '--add','Microsoft.VisualStudio.Component.VC.ATLMFC', `
@@ -135,10 +136,13 @@ RUN Invoke-WebRequest https://win.rustup.rs/x86_64 -OutFile C:\rustup-init.exe; 
 RUN Invoke-WebRequest https://github.com/msys2/msys2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.sfx.exe -OutFile C:\msys2.exe; `
     Start-Process -FilePath C:\msys2.exe -Wait -NoNewWindow -ArgumentList '-y','-oC:\'; `
     Remove-Item C:\msys2.exe -Force
-RUN C:\msys64\usr\bin\bash -lc "pacman --noconfirm -Syuu"; `
-    C:\msys64\usr\bin\bash -lc "pacman --noconfirm -Syuu"; `
-    C:\msys64\usr\bin\bash -lc "pacman --noconfirm -S --needed mingw-w64-x86_64-glew mingw-w64-x86_64-libarchive make autoconf automake libtool bison flex nasm p7zip patch unzip zip pkgconf"; `
-    taskkill /F /FI "MODULES eq msys-2.0.dll"; if ($LASTEXITCODE -ne 0) { Write-Host 'no stray msys procs (ok)' }
+# 注: bash -lc / taskkill の引数は **シングルクォート**にすること。ダブルクォートだと
+#     Docker→PowerShell の受け渡しで剥がれ、pacman が操作フラグを受け取れず無言で失敗する。
+RUN C:\msys64\usr\bin\bash -lc 'pacman --noconfirm -Syuu'; `
+    C:\msys64\usr\bin\bash -lc 'pacman --noconfirm -Syuu'; `
+    C:\msys64\usr\bin\bash -lc 'pacman --noconfirm -S --needed mingw-w64-x86_64-glew mingw-w64-x86_64-libarchive make autoconf automake libtool bison flex nasm p7zip patch unzip zip pkgconf'; `
+    taskkill /F /FI 'MODULES eq msys-2.0.dll' | Out-Null; `
+    if ((Test-Path 'C:\msys64\usr\bin\flex.exe') -and (Test-Path 'C:\msys64\usr\bin\bison.exe')) { Write-Host 'MSYS2 flex/bison OK'; exit 0 } else { Write-Host 'ERROR: MSYS2 flex/bison missing'; exit 1 }
 
 # ============================================================================
 # 9) ENV ブロック — git に存在しない「非永続フィックス」をイメージに焼き込む。

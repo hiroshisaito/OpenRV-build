@@ -44,7 +44,10 @@ param(
   [switch]$SkipInstall
 )
 
-$ErrorActionPreference = 'Stop'
+# 'Continue' は意図的。'Stop' だと PowerShell 5.1 が cmake/bison/flex の stderr 警告を
+# 致命的エラーと誤認して configure/build を途中で打ち切る(native コマンドの既知の罠)。
+# 実際の失敗は Invoke-Checked の $LASTEXITCODE と明示的な Die() で検出する。
+$ErrorActionPreference = 'Continue'
 
 function Step($msg)  { Write-Host "==> $msg" -ForegroundColor Cyan }
 function Warn($msg)  { Write-Host "WARN: $msg" -ForegroundColor Yellow }
@@ -53,7 +56,10 @@ function Die($msg)   { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
 function Invoke-Checked {
   param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string[]]$Args)
   Write-Host ">> $Exe $($Args -join ' ')" -ForegroundColor DarkGray
-  & $Exe @Args
+  # cmake/bison/flex は警告を stderr に出す。stderr のまま外へ流すと、コンテナ→docker→
+  # 外側シェルへ伝播し native コマンドエラー扱いで打ち切られることがある。stderr を
+  # stdout にマージし、Write-Host で「ただのテキスト」として出す($LASTEXITCODE は保持)。
+  & $Exe @Args 2>&1 | ForEach-Object { Write-Host $_ }
   return $LASTEXITCODE
 }
 
@@ -66,6 +72,27 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 if (-not (Test-Path $vswhere)) { Die "vswhere が見つからない: $vswhere (VS Build Tools 未導入?)" }
 $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vsPath) { Die "VC.Tools を持つ VS インストールが見つからない" }
+
+# --- MSVC 14.50 を強制 (VsDevShell の前に) ---------------------------------
+# コンテナ既定の MSVC 14.51 は Qt 6.5.3 のヘッダが使う stdext を削除しており非互換
+# (imgui 等が C2065/C3861 で失敗)。実機の成功ビルドは 14.50。env(VCToolsVersion)も
+# default.txt も MSBuild の props Choose(14.51 優先)に負けるため、**14.51 を一時的に
+# リネームで無効化**して 14.50 を唯一の選択肢にする(コンテナは使い捨てなので安全)。
+$msvcRoot = Join-Path $vsPath 'VC\Tools\MSVC'
+$v1450 = (Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '14.50.*' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name
+if ($v1450) {
+  # @() で先に列挙を確定させる(パイプライン中のリネームによる連鎖マッチを防ぐ)
+  @(Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '14.51.*' -and $_.Name -notlike '*.disabled' }) | ForEach-Object {
+    Rename-Item -LiteralPath $_.FullName -NewName ($_.Name + '.disabled') -ErrorAction SilentlyContinue
+  }
+  $props1451 = Join-Path $vsPath 'VC\Auxiliary\Build\v145\Microsoft.VCToolsVersion.VC.14.51.props'
+  if (Test-Path $props1451) { Rename-Item -LiteralPath $props1451 -NewName 'Microsoft.VCToolsVersion.VC.14.51.props.disabled' -ErrorAction SilentlyContinue }
+  Set-Content -LiteralPath (Join-Path $vsPath 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') -Value $v1450 -Encoding ascii
+  Write-Host "MSVC 14.51 を無効化し 14.50 ($v1450) を強制" -ForegroundColor Green
+} else {
+  Warn "MSVC 14.50 が見つからない。既定(14.51)を使用 — Qt 6.5.3 stdext エラーの可能性大。"
+}
+
 $devShellDll = Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
 if (-not (Test-Path $devShellDll)) { Die "DevShell モジュールが見つからない: $devShellDll" }
 Import-Module $devShellDll
@@ -84,7 +111,25 @@ $env:TMP = $tmp; $env:TEMP = $tmp; $env:TMPDIR = $tmp
 
 # CPython PCbuild が VisualStudioVersion 18.0 で v140 にフォールバックするのを防ぐ。
 # CMake 生成の .vcxproj は明示的に PlatformToolset を書くので影響を受けない。
-$env:PlatformToolset = 'v143'
+# VS2026 のプラットフォームツールセットは v180(v143 ではない。コンテナの
+# MSBuild\Microsoft\VC 配下が v180 であることを確認済み)。CPython PCbuild が
+# VisualStudioVersion 18.0 で v140 にフォールバックするのを、この env で v180 に上書き。
+$env:PlatformToolset = 'v180'
+
+# MSVC バージョンピン留め: VS2026 既定は最新の 14.51 だが、Qt 6.5.3 のヘッダが使う
+# stdext を 14.51 が削除しており非互換(imgui 等のコンパイルが C2065 で失敗)。
+# 実機で成功したのは 14.50。イメージに入れた 14.50.x を発見し、CMake 生成プロジェクト
+# (-T v180,version=14.50.x)と CPython の MSBuild(VCToolsVersion env)の双方に使わせる。
+$script:MsvcToolsetArg = ''
+$msvcRoot = Join-Path $vsPath 'VC\Tools\MSVC'
+$v1450 = (Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '14.50.*' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name
+if ($v1450) {
+  $env:VCToolsVersion = $v1450
+  $script:MsvcToolsetArg = "v180,version=$v1450"
+  Write-Host "MSVC pinned to $v1450 (Qt 6.5.3 と非互換の 14.51 を回避)" -ForegroundColor Green
+} else {
+  Warn "MSVC 14.50 が見つからない。既定(14.51)を使用 — Qt 6.5.3 stdext エラーの可能性大。"
+}
 
 # (RUSTUP_TOOLCHAIN / CMAKE_POLICY_VERSION_MINIMUM / DISTUTILS_USE_SDK /
 #  PATH はイメージの ENV で設定済み)
@@ -102,6 +147,10 @@ if (-not (Test-Path $QtLocation))           { Die "Qt が見つからない: $Qt
 if (-not (Test-Path $PerlRoot))             { Die "Strawberry Perl が見つからない: $PerlRoot (OpenSSL ビルドに必須)" }
 $gitExe = 'C:/Program Files/Git/bin/git.exe'
 if (-not (Test-Path $gitExe))               { Die "Git for Windows が見つからない: $gitExe" }
+# マウントしたソースはコンテナと別ユーザ所有なので Git の dubious ownership を解除
+# (rv_git.cmake が configure 時に git を呼ぶため。submodule も含め全ディレクトリを許可)
+& $gitExe config --global --add safe.directory '*' 2>$null
+& $gitExe config --global --add safe.directory "$Src" 2>$null
 if ($Parallel -le 0) { $Parallel = [Environment]::ProcessorCount }
 Write-Host "Parallel jobs = $Parallel"
 
@@ -132,6 +181,10 @@ $cfg = @(
   # MSYS2 git ではなくネイティブ git を強制 (ExternalProject clone のため)
   "-DGIT_EXECUTABLE=$gitExe"
 )
+# MSVC 14.50 のピン留めは $env:VCToolsVersion(上で設定)で行う。
+# 注意: cmake に -T v180,version=14.50.x を渡すと configure プローブが MSB8020 で失敗するため -T は使わない。
+# CMake 生成の .vcxproj は VCToolsVersion を明示しないので、env の VCToolsVersion=14.50 が
+# MSBuild プロパティとして採用され、コンパイラが 14.50 になる(toolset は既定 v180)。
 if ($DisableProRes) {
   # 商用配布向け: FFmpeg 内蔵 ProRes デコーダ(Apple 非ライセンス)を無効化
   $cfg += '-DRV_FFMPEG_NON_FREE_DECODERS_TO_ENABLE='
@@ -158,7 +211,7 @@ function Patch-PythonProps([string]$path) {
   if ($content -match "VisualStudioVersion[^<]*18\.0") { return $false } # 既にパッチ済み
   $inject = @'
   <PropertyGroup Condition="'$(VisualStudioVersion)' == '18.0'">
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v180</PlatformToolset>
   </PropertyGroup>
 </Project>
 '@
