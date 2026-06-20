@@ -75,15 +75,19 @@ if (-not $vsPath) { Die "VC.Tools を持つ VS インストールが見つから
 
 # --- MSVC 14.50 を強制 (VsDevShell の前に) ---------------------------------
 # コンテナ既定の MSVC 14.51 は Qt 6.5.3 のヘッダが使う stdext を削除しており非互換
-# (imgui 等が C2065/C3861 で失敗)。実機の成功ビルドは 14.50。env(VCToolsVersion)も
-# default.txt も MSBuild の props Choose(14.51 優先)に負けるため、**14.51 を一時的に
-# リネームで無効化**して 14.50 を唯一の選択肢にする(コンテナは使い捨てなので安全)。
+# (imgui/PySide6 等が C2065/C3861 で失敗)。実機の成功ビルドは 14.50。
+# 14.51 を無効化して 14.50 を唯一の選択肢にする。3経路すべてを塞ぐ必要がある:
+#  (1) MSBuild(CMake生成)= props Choose が 14.51 優先 → VC.14.51.props をリネーム
+#  (2) make_pyside6.py = VC\Tools\MSVC\* を降順 listdir して cl.exe のある最上位を採用
+#      → 14.51 ディレクトリを MSVC\ の外へ移動(同一場所リネームでは cl.exe が残り拾われる)
+#  (3) vcvarsall の既定 = Microsoft.VCToolsVersion.default.txt を 14.50 に
 $msvcRoot = Join-Path $vsPath 'VC\Tools\MSVC'
+$msvcParent = Split-Path $msvcRoot -Parent
 $v1450 = (Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '14.50.*' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name
 if ($v1450) {
-  # @() で先に列挙を確定させる(パイプライン中のリネームによる連鎖マッチを防ぐ)
-  @(Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '14.51.*' -and $_.Name -notlike '*.disabled' }) | ForEach-Object {
-    Rename-Item -LiteralPath $_.FullName -NewName ($_.Name + '.disabled') -ErrorAction SilentlyContinue
+  # @() で先に列挙を確定させる。14.51 を MSVC\ の外(VC\Tools\)へ移動して listdir から消す。
+  @(Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '14.51.*' }) | ForEach-Object {
+    Move-Item -LiteralPath $_.FullName -Destination (Join-Path $msvcParent ($_.Name + '.disabled')) -ErrorAction SilentlyContinue
   }
   $props1451 = Join-Path $vsPath 'VC\Auxiliary\Build\v145\Microsoft.VCToolsVersion.VC.14.51.props'
   if (Test-Path $props1451) { Rename-Item -LiteralPath $props1451 -NewName 'Microsoft.VCToolsVersion.VC.14.51.props.disabled' -ErrorAction SilentlyContinue }
@@ -108,6 +112,13 @@ Remove-Item Env:\VIRTUAL_ENV -ErrorAction SilentlyContinue
 $tmp = 'C:\_rvtmp'
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $env:TMP = $tmp; $env:TEMP = $tmp; $env:TMPDIR = $tmp
+
+# Qt の bin を PATH に追加。PySide6 の .pyi(型スタブ)生成は、ビルド済みモジュールを
+# import して走るため、QtWebEngineCore 等の依存 DLL(Qt6WebEngineCore.dll など)が
+# 必要。make_pyside6.py は PATH を掃除するが C:\ 形式の有効エントリは保持するので、
+# ここで Qt bin を前置すれば build_env に伝播する。
+$qtBin = ($QtLocation -replace '/', '\') + '\bin'
+if (Test-Path $qtBin) { $env:PATH = "$qtBin;" + $env:PATH; Write-Host "Qt bin を PATH に追加: $qtBin" }
 
 # ツールセット方針:
 #  - CMake 生成プロジェクト(imgui/OpenEXR 等): CMake が既定で v180 を書く + 14.50(14.51無効化済み)。
