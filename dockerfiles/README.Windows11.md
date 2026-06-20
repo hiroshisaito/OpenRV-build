@@ -18,7 +18,7 @@
 |---|---|
 | 生成器 | `Visual Studio 18 2026` (VS Build Tools 2026 / `VS_CHANNEL=18/stable`) |
 | CMake | 4.2.3 |
-| ツールセット | `-T` 無指定(生成器既定 v143) |
+| ツールセット | `-T` 無指定(生成器既定 v180)。MSVC は **14.50 にピン**(14.51 を一時無効化。Qt 6.5.3 非互換回避)、CPython のみ **v143/14.44**(PCbuild が v180 不可) |
 | VFX プラットフォーム | CY2025 (Qt 6.5.3 / Python 3.11.9 / OCIO 2.4.2 / Boost 1.85.0) |
 | ベースイメージ | `mcr.microsoft.com/windows/servercore:ltsc2022` |
 | ソースブランチ | `main`(VS2025/CY2025 パッチを全内包) |
@@ -32,13 +32,10 @@ VS2025 固有パッチ(boost ラッパー等)の挙動も要確認です。
 0. **UEFI/BIOS で CPU 仮想化 (Intel VT-x / AMD SVM) を有効化。** Hyper-V(Windows
    コンテナに必須)が動く前提。Task Manager → パフォーマンス → CPU →「仮想化」が
    「無効」なら、再起動して UEFI で `Intel Virtualization Technology` または
-   `SVM Mode` を ON にする。
-   確認は **Task Manager の「仮想化」表示**を正とする。
+   `SVM Mode` を ON にする。確認:
    ```powershell
-   (Get-CimInstance Win32_ComputerSystem).HypervisorPresent  # True ならOK(WSL2/Hyper-V 稼働中)
+   (Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled  # True を期待
    ```
-   注: 一度 WSL2 や Hyper-V が動くと `(Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled`
-   は **False を返すのが正常**(ハイパーバイザが仮想化拡張を先に掴むため)。判定に使わないこと。
 1. **Windows 11 Pro/Enterprise**(Home は Windows コンテナ非対応)で **Hyper-V +
    Containers** 機能を有効化(Docker Desktop インストーラが自動で行う。手動なら
    管理者 PowerShell で `Enable-WindowsOptionalFeature -Online -FeatureName
@@ -73,20 +70,50 @@ docker build -m 2GB `
 
 **ホストの `_build` を再利用しないこと。** ホストの `_build` は `CMakeCache.txt` が
 ホスト側 VS のパス(`D:/Program Files/Microsoft Visual Studio/18/...`)を指しており、
-コンテナで再利用すると壊れます。クリーン/独立ビルドのため、ソースは read-only で
-マウントし、ビルドは名前付きボリューム、成果物(`_install`)はホストの出力先に出します。
+コンテナで再利用すると壊れます。クリーン/独立ビルドのため、ビルドは名前付きボリューム、
+成果物(`_install`)はホストの出力先に出します。
+
+> ⚠ **ソースは書き込み可能でマウントすること(`:ro` 不可)。** OpenRV の configure は
+> ソースツリー内に `*.mu.tmp`→`*.mu`(`maya_tools.mu` 等、`.gitignore` 済みなので git は
+> 汚れない)を `CONFIGURE_FILE` で生成し、git submodule の `core.worktree` も書き換えます。
+> `:ro` だと `System Error: Permission denied` で `Configuring incomplete` になります。
+> これはネイティブビルドでも起きる正規挙動で、ハーメチック性(=ビルドツールの隔離)は
+> 損なわれません。ホスト repo の tracked ファイルは変更されません。
 
 ```powershell
-docker run --rm -it --isolation=process `
-  -v D:\GitHub\OpenRV-build:C:\src:ro `   <# ソース(read-only。ホスト repo を汚さない。submodule 取得済み前提) #> `
+docker run --rm --cpu-count 6 --memory 48g `
+  -e RV_PYSIDE_SKIP_WEBENGINE_CHECK=1 `   <# servercore は Media Foundation 非搭載のため WebEngine import チェックをスキップ #> `
+  -v D:\GitHub\OpenRV-build:C:\src `      <# ソース(書込可。configure が gitignore済み *.mu を生成。submodule 取得済み前提) #> `
   -v openrv-build:C:\build `              <# ビルド(名前付きボリューム。再実行で依存を再利用) #> `
   -v D:\rv-install:C:\out `               <# 成果物 _install の出力先(QA 機へコピー) #> `
   openrv-buildenv:vs2026-cy2025 `
-  -Command "C:\build-openrv.ps1 -Src C:\src -BuildDir C:\build -InstallDir C:\out"
+  -File C:\src\dockerfiles\build-openrv.ps1 -Src C:\src -BuildDir C:\build -InstallDir C:\out
 ```
 
+> ✅ **2026-06 検証済み**: 上記で完走し `C:\out\bin\rv.exe`(12.4 MB)+ 完全な install ツリー
+> (~1 GB / 約16,000 ファイル)を生成。`dumpbin /dependents rv.exe` の依存はすべて同梱 DLL か
+> 標準 Windows システム DLL(+ 同梱 VC ランタイム)で、**開発機固有ライブラリへの依存はゼロ**。
+
+**必須フラグ(検証で確定):**
+- **`--cpu-count 6`** — PySide6 は内部 ninja を `os.cpu_count()` 並列で回す。CPU を絞らないと
+  QtWebEngineCore の巨大ラッパーを多並列コンパイルしてメモリ枯渇 → `C1060: out of heap space`。
+  ホスト 64 GB なら 6 並列(× 約7 GB)が安全。`--memory 48g` も明示する(既定は小さい)。
+- **`-e RV_PYSIDE_SKIP_WEBENGINE_CHECK=1`** — `Qt6WebEngineCore.dll` は Media Foundation を要求するが
+  servercore に無い。これにより PySide6 の `.pyi` 生成(WebEngine はスタブ化)とパッケージ検証
+  (WebEngine import を回避)を通す。**WebEngine バインディング(.pyd)自体はビルドされ、実 Windows
+  (Media Foundation あり)では動作する。** 欠けるのは WebEngine の型スタブ(.pyi)のみで実行には不要。
+- **`-InstallDir` はバックスラッシュ可**(スクリプトが CMAKE_INSTALL_PREFIX / `--install --prefix` を
+  フォワードスラッシュに正規化する。生の `--prefix C:\out` だと install スクリプトが `\o` 等を
+  不正エスケープと解釈して失敗するため)。
+
+> ⚠ **`rv.exe -version`/GUI の実行検証はコンテナでは不可**(GPU/OpenGL/ディスプレイ無し)。
+> コンテナの成果物は install ツリー。実行検証は実 GPU の QA 機で `rv.exe -version`(→ 3.1.0)等で行う。
+
+- イメージに焼いた `C:\build-openrv.ps1` を使うなら `-File C:\build-openrv.ps1`。
+  マウントした最新版を使うなら `-File C:\src\dockerfiles\build-openrv.ps1`(上記)。
 - `0xc0370101`(ホスト/コンテナ OS 不一致)が出たら `--isolation=hyperv` を付ける。
-- read-only マウントで `cannot write to C:\src` 等が出たら `:ro` を外す。
+- `Permission denied` / `Configuring incomplete` が出たら `:ro` が付いていないか確認。
+- `C1060: out of heap space` が出たら `--cpu-count` を下げる(4 など)。
 - **完全に手元から独立**させたいなら、ソースをマウントせずコンテナ内で取得:
   `git clone --recursive -b main https://github.com/hiroshisaito/OpenRV-build C:\src`
   してからビルドする(ネットワーク必須・push 済みコミットが対象)。
@@ -116,13 +143,13 @@ SDK zip はイメージに焼き込みません。実行時にバインドマウ
 
 ```powershell
 docker run --rm -it --isolation=process `
-  -v D:\GitHub\OpenRV-build:C:\src:ro `
+  -v D:\GitHub\OpenRV-build:C:\src `
   -v openrv-build:C:\build `
   -v D:\rv-install:C:\out `
   -v C:\secrets\bmd:C:\bmd:ro `
   -e RV_DEPS_BMD_DECKLINK_SDK_ZIP_PATH=C:/bmd/Blackmagic_DeckLink_SDK_16.0.zip `
   openrv-buildenv:vs2026-cy2025 `
-  -Command "C:\build-openrv.ps1 -Src C:\src -BuildDir C:\build -InstallDir C:\out"
+  -File C:\src\dockerfiles\build-openrv.ps1 -Src C:\src -BuildDir C:\build -InstallDir C:\out
 ```
 
 > AJA プラグインは GitHub から自動取得(MIT, 17.6.0.hotfix1)されるため SDK 不要です。

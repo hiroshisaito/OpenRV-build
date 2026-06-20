@@ -52,14 +52,19 @@ def test_python_distribution(python_home: str) -> None:
         print(f"Moving {python_home} to {tmp_python_home}")
         shutil.move(python_home, tmp_python_home)
 
+        # Validate the freshly-built PySide6 package by importing it.
+        if os.environ.get("RV_PYSIDE_SKIP_WEBENGINE_CHECK") == "1":
+            # "from PySide6 import *" eagerly imports EVERY module (PySide6.__all__),
+            # including QtWebEngineCore, whose Qt6WebEngineCore.dll requires Media Foundation
+            # -- a component absent on Windows Server Core build containers. Validate a
+            # WebEngine-free core subset instead; the WebEngine binding (.pyd) is built and
+            # works on a real Windows (the only build-time WebEngine import is this check).
+            _validation_code = "from PySide6 import QtCore, QtGui, QtWidgets, QtNetwork, QtQml"
+        else:
+            _validation_code = "from PySide6 import *\nfrom PySide6 import QtWebEngineCore"
         python_validation_args = get_python_interpreter_args(tmp_python_home, VARIANT) + [
             "-c",
-            "\n".join(
-                [
-                    "from PySide6 import *",
-                    "from PySide6 import QtWebEngineCore",
-                ]
-            ),
+            _validation_code,
         ]
         print(f"Validating the PySide package with {python_validation_args}")
         subprocess.run(python_validation_args).check_returncode()
