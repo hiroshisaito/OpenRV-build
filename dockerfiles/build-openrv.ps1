@@ -14,11 +14,12 @@
       MAX_PATH 超過 → C1083)。
     * 短い TMP/TEMP/TMPDIR (opentimelineio の pip tlog が MAX_PATH 超過するのを防ぐ。
       python3.cmake も pip 用に短 temp を設定するが多重防御)。
-    * MSBuild プロパティ PlatformToolset=v143 を環境変数で立てる。CPython の
-      PCbuild/python.props は PlatformToolset 未指定時 VisualStudioVersion 18.0 で
-      v140 にフォールバックして失敗するが、環境変数で非空にすれば v143 を維持できる
-      (python.props を編集せず解決)。効かない環境向けに python.props 直接パッチも
-      フォールバックとして実装。
+    * CPython を v143/MSVC 14.44 でビルドさせる。VS2026 既定の v180 は CPython の PCbuild が
+      解決できず MSB8020 になる。$env:PlatformToolset は「あえて設定しない」(CMake 側の既定
+      v180 と競合するため)。代わりに dependencies ビルドが失敗したら python.props へ
+      <PlatformToolset>v143</PlatformToolset> を注入して resume する(これが実際に効く主機構。
+      下の dependencies リカバリ参照)。CMake 依存側は v180 + MSVC 14.50($env:VCToolsVersion=14.50、
+      14.51 を一時無効化)。
     * -DGIT_EXECUTABLE で Git for Windows を固定 (MSYS2 git は ExternalProject の
       clone を 'remote helper https aborted session' で壊す)。
 
@@ -215,9 +216,11 @@ if ((Invoke-Checked -Exe 'cmake' -Args $cfg) -ne 0) { Die "configure 失敗" }
 if ($ConfigureOnly) { Step "ConfigureOnly 指定のため終了"; exit 0 }
 
 # ---------------------------------------------------------------------------
-# 4) dependencies — python.props v143 リカバリ付き
-#    PlatformToolset=v143 環境変数で通常は回避できるが、効かない場合に備え、
-#    失敗時 python.props を直接パッチして resume (ExternalProject はスタンプで再開)。
+# 4) dependencies — python.props v143 注入リカバリ付き
+#    CPython は VS2026 既定の v180 を解決できず MSB8020 になる。$env:PlatformToolset は設定しない
+#    (CMake 既定 v180 と競合)ので、初回は失敗する。失敗したら python.props へ v143 を注入して
+#    resume する(これが主機構。ExternalProject はスタンプで再開)。フレッシュビルドでは
+#    「初回失敗 → 注入 → 再試行で成功」が正常な流れ。
 # ---------------------------------------------------------------------------
 $pp = Join-Path $BuildDir 'RV_DEPS_PYTHON3\src\PCbuild\python.props'
 

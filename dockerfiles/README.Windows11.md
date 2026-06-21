@@ -48,7 +48,7 @@ VS2025 固有パッチ(boost ラッパー等)の挙動も要確認です。
    ```json
    { "storage-opts": ["size=127GB"] }
    ```
-   既定の 20GB では VS Build Tools が入りません(イメージは実測 25〜40GB)。
+   既定の 20GB では VS Build Tools が入りません(イメージは実測 23.6GB)。
    process 分離が `0xc0370101` で失敗する場合は `{"exec-opts":["isolation=hyperv"]}` を追加。
    編集後 Docker Desktop を Restart。
 4. ホストが Win11 24H2 未満なら `ltsc2022`(既定)のまま。`ltsc2025` は 24H2+ のみ。
@@ -106,8 +106,10 @@ docker run --rm --cpu-count 6 --memory 48g `
   フォワードスラッシュに正規化する。生の `--prefix C:\out` だと install スクリプトが `\o` 等を
   不正エスケープと解釈して失敗するため)。
 
-> ⚠ **`rv.exe -version`/GUI の実行検証はコンテナでは不可**(GPU/OpenGL/ディスプレイ無し)。
-> コンテナの成果物は install ツリー。実行検証は実 GPU の QA 機で `rv.exe -version`(→ 3.1.0)等で行う。
+> ⚠ **GUI/フルな実行検証はコンテナ不可**(GPU/OpenGL/ディスプレイ無し)。コンテナ内では
+> `rv.exe -version` は exit 0 で起動するが GUI サブシステムのため出力は出ない。コンテナの成果物は
+> install ツリーで、実行検証は実 GPU の QA 機で行う(例: PATH を System32 のみに絞っても
+> `rv.exe -version` → **3.2.0** を出力し、同梱 DLL + 標準 Windows だけで動くことを確認済み)。
 
 - イメージに焼いた `C:\build-openrv.ps1` を使うなら `-File C:\build-openrv.ps1`。
   マウントした最新版を使うなら `-File C:\src\dockerfiles\build-openrv.ps1`(上記)。
@@ -142,17 +144,64 @@ SDK zip はイメージに焼き込みません。実行時にバインドマウ
 `DeckLinkAPI.h` を生成します。
 
 ```powershell
-docker run --rm -it --isolation=process `
+docker run --rm --cpu-count 6 --memory 48g `
+  -e RV_PYSIDE_SKIP_WEBENGINE_CHECK=1 `   <# 上記メイン例と同じ必須フラグ #> `
+  -e RV_DEPS_BMD_DECKLINK_SDK_ZIP_PATH=C:/bmd/Blackmagic_DeckLink_SDK_16.0.zip `
   -v D:\GitHub\OpenRV-build:C:\src `
   -v openrv-build:C:\build `
   -v D:\rv-install:C:\out `
   -v C:\secrets\bmd:C:\bmd:ro `
-  -e RV_DEPS_BMD_DECKLINK_SDK_ZIP_PATH=C:/bmd/Blackmagic_DeckLink_SDK_16.0.zip `
   openrv-buildenv:vs2026-cy2025 `
   -File C:\src\dockerfiles\build-openrv.ps1 -Src C:\src -BuildDir C:\build -InstallDir C:\out
 ```
 
 > AJA プラグインは GitHub から自動取得(MIT, 17.6.0.hotfix1)されるため SDK 不要です。
+
+## 別マシンの Docker へ配布する
+
+このイメージは env-only(本体ソースを含まない)。配布は2通りあるが、**ライセンス上、配れる相手が違う**:
+
+> 🚫 **一般公開（不特定多数への配布・公開レジストリ）は A 一択。**
+> ビルド済みイメージ(B)は **VS Build Tools EULA・Windows ベースイメージ・Qt LGPL** により
+> **公開配布できない**。B は「VS / Windows ライセンスを持つ相手への私的転送」または
+> 「社内/プライベートレジストリ」限定。
+
+| | 中身 | 配布できる範囲 |
+|---|---|---|
+| **A. リポジトリ配布** | Dockerfile + スクリプト + ソース(バイナリ無し)| **公開可**(OSS リポジトリとして自由)|
+| **B. ビルド済みイメージ** | VS Build Tools / Qt / Windows ベース等を内包 | **私的転送 / 社内レジストリ限定**(公開禁止)|
+
+### A. リポジトリを配って各自 `docker build`(公開可・推奨・小さい)
+
+配るもの = この `OpenRV-build` リポジトリ一式(`dockerfiles/`〔Dockerfile + build-openrv.ps1 + 本書〕
++ OpenRV ソース〔Apache-2.0〕+ フォークパッチ、submodule 取得済み)。受け取り側は「ホスト前提条件」を
+満たしたうえで `docker build`(~30–40分・要ネット)→ メイン手順で `docker run`。
+**各マシンが公式インストーラから VS/Qt/Windows を取得し、各自が EULA に同意してイメージを作る**ので、
+配布物にライセンス制限のあるバイナリを含まない=**一般公開でも問題なし**。Git だけで配れるのが利点。
+
+### B. ビルド済みイメージを転送(私的/社内限定・速いが大きい)
+
+```powershell
+# 送る側
+docker save openrv-buildenv:vs2026-cy2025 -o openrv-buildenv.tar    # 約 23.6GB
+# 受け取り側
+docker load -i openrv-buildenv.tar
+```
+
+加えて **リポジトリ(`build-openrv.ps1` とソース)も別途必要**(イメージは env-only で本体を含まない)。
+
+> ⚠ **B は公開配布できない（再掲・重要）。** イメージには再配布が制限される下記が含まれる:
+> - **Visual Studio Build Tools** — EULA が第三者への再配布(を含むイメージ配布)を**禁止**。各利用者が
+>   自分でライセンス同意してインストールする前提。**これ1点だけで公開不可。**
+> - **Windows ベースイメージ**(servercore:ltsc2022)— 受け取り側に Windows ライセンスが必要。
+> - **Qt 6.5.3 (LGPLv3)** — 再配布は可能だが条件付き(ライセンス文同梱・Qt 差し替え可能性の維持 等)。
+>
+> 許される範囲: **VS / Windows ライセンス保有者への私的転送**、または **社内/プライベートレジストリ**。
+> 公開レジストリへの `docker push` は不可。BMD/AJA SDK はそもそも焼いていない。
+
+どちらの方法でも、受け取り側の前提は上の「ホスト前提条件」と同じ(Win11 Pro / Docker Desktop を
+Windows コンテナモード / daemon.json `storage-opts`)。ビルド実行は本書メイン手順の `docker run`
+(必須フラグ `--cpu-count 6 --memory 48g -e RV_PYSIDE_SKIP_WEBENGINE_CHECK=1`)。
 
 ## このイメージが内部で行っている「非永続フィックス」
 
@@ -163,22 +212,32 @@ docker run --rm -it --isolation=process `
 - `CMAKE_POLICY_VERSION_MINIMUM=3.5`(**ENV で**。`-D` だと Qt config を壊す)
 - `VIRTUAL_ENV` クリア(PySide6 の MAX_PATH 超過 → C1083 回避)
 - 短い `TMP/TEMP/TMPDIR=C:\_rvtmp`(opentimelineio の pip tlog MAX_PATH 回避)
-- `PlatformToolset=v143`(CPython PCbuild が VS18 で v140 にフォールバックするのを防ぐ。
-  効かない場合は `python.props` を直接パッチして resume するフォールバック付き)
+- **CPython を v143/MSVC 14.44 でビルド**(VS2026 既定の v180 は CPython の PCbuild が解決できず
+  `MSB8020`)。`$env:PlatformToolset` は**あえて設定しない**(CMake 側の既定 v180 と競合するため)。
+  代わりに build-openrv.ps1 が dependencies ビルドの失敗時に `python.props` へ
+  `<PlatformToolset>v143</PlatformToolset>` を注入して resume する **= これが実際に効く主機構**
+  (フレッシュビルドでは「初回失敗 → 注入 → 再試行で成功」となる)。CMake 依存側は v180 + MSVC 14.50
+  ピン(`$env:VCToolsVersion=14.50`、14.51 を一時無効化)。
 - `-DGIT_EXECUTABLE=...Git/bin/git.exe`(MSYS2 git は ExternalProject clone を壊す)
 - ビルド前に `Enter-VsDevShell`(FFmpeg/dav1d/GLEW が `cl.exe` を PATH から呼ぶため)
 
-## 初回ビルドで検証すべき項目 (机上設計のため未実証)
+## 検証済みの要点 (2026-06、コンテナで実ビルド + まっさら再現を確認)
 
-1. **VS2026 (VS18) Build Tools のコンテナ導入** — `aka.ms/vs/18/stable/vs_buildtools.exe`
-   + `Microsoft.VisualStudio.Workload.VCTools` が通るか(GA 後数ヶ月で VS2022 ほど
-   枯れていない)。`Windows11SDK.22621` コンポーネント ID が当該チャネルに存在するか。
-2. **`PlatformToolset=v143` 環境変数**が CPython PCbuild に効くか(効かなければ
-   `python.props` 直接パッチのフォールバックが発動)。本質的な恒久対策は
-   `make_python.py` の `build.bat` 呼び出しに `/p:PlatformToolset=v143` を渡すこと。
-3. **MSYS2 残留プロセス kill**(`taskkill /F /FI "MODULES eq msys-2.0.dll"`)が効くか。
-4. **MAX_PATH ×3** が全て回避できるか(短ルート + `VIRTUAL_ENV` クリア + 短 TMP)。
-5. **インストーラ URL の生存**(`aka.ms/vs`、MSYS2 nightly sfx、`win.rustup.rs`、
-   Qt ミラー)。再現性重視なら依存 tarball をローカルミラーに pin。
+空ボリュームから全28依存をビルドして完走し、`rv.exe`(13,009,408 bytes)+ 完全な install ツリーを生成。
+別ボリュームでのまっさら再ビルドでも **同一サイズの rv.exe** を確認(再現性 OK)。当初の懸念点はすべて解決済み:
 
-問題が出たら `workbench_history.md`(セッション 2/5)と `FORK_NOTES.md` を参照。
+1. **VS2026 (VS18) Build Tools のコンテナ導入** — OK。`aka.ms/vs/18/stable/vs_buildtools.exe`
+   + `Workload.VCTools` + `Windows11SDK.22621` + `VC.14.50.18.0` / `VC.14.44.17.14` が通る。
+2. **CPython のツールセット** — `$env:PlatformToolset` は使わず(CMake 既定 v180 と競合)、
+   `python.props` への v143 注入(dependencies 失敗時リトライ)で解決。上記「非永続フィックス」参照。
+3. **MSYS2 残留プロセス kill**(`taskkill /F /FI "MODULES eq msys-2.0.dll"`)— OK(flex/bison 導入を検証)。
+4. **MAX_PATH ×3**(短ルート + `VIRTUAL_ENV` クリア + 短 TMP `C:\_rvtmp`)— OK。
+5. **C1060 / Media Foundation / install パス** — `--cpu-count 6 --memory 48g`(PySide6 の WebEngine
+   ラッパー多並列コンパイルによる C1060 回避)、`-e RV_PYSIDE_SKIP_WEBENGINE_CHECK=1`(MF 非搭載の
+   servercore で WebEngine の .pyi をスタブ化 + パッケージ検証を回避)、install prefix のフォワード
+   スラッシュ正規化、で解決(本書のメイン手順に反映済み)。
+
+> ⚠ **唯一残る外部依存リスク = インストーラ URL の生存**(`aka.ms/vs`、MSYS2 nightly sfx、
+> `win.rustup.rs`、Qt ミラー)。長期の再現性を重視するなら、これらの取得物をローカルミラーに pin する。
+
+詳細な経緯は `workbench_history.md` と `FORK_NOTES.md` を参照。

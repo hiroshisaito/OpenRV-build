@@ -55,8 +55,9 @@ RUN [System.Net.ServicePointManager]::SecurityProtocol = 3072; `
 #    --norestart は必須(コンテナ内再起動は ERROR_TOO_MANY_OPEN_FILES を返す)。
 #    終了コード 3010 = "成功・要再起動" は握りつぶす。
 #    旧 Win10/8.1 SDK はコンテナに入らないので --remove する。
-#    実ビルドは -T 無指定(生成器既定 v143)なので特定ツールセットを pin しない。
-#    Boost VS2025 ラッパーは存在する MSVC を自前で glob するため追加 pin 不要。
+#    -T 無指定(生成器既定は v180)。ただし CMake 依存は v180+MSVC 14.50、CPython は v143+MSVC 14.44 を
+#    使い分けるため、VC.14.50.18.0 と VC.14.44.17.14 の両コンポーネントを --add する(下記)。
+#    14.50 ピン(+14.51 一時無効化)と CPython の python.props v143 注入は build-openrv.ps1 が実行時に行う。
 # ============================================================================
 RUN $u = 'https://aka.ms/vs/{0}/vs_buildtools.exe' -f $env:VS_CHANNEL; `
     Write-Host "Downloading VS Build Tools bootstrapper: $u"; `
