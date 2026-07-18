@@ -227,6 +227,48 @@ def build() -> None:
     subprocess.run(build_args, cwd=SOURCE_DIR, env=build_env).check_returncode()
 
 
+def install_pkgconfig_files() -> None:
+    """
+    Install OpenSSL's pkg-config (.pc) files, which `install_sw` does NOT install.
+
+    FFmpeg 8's configure requires OpenSSL via pkg-config (it no longer falls back
+    to check_lib -lssl/-lcrypto the way FFmpeg 6 did), so RV_DEPS_OPENSSL must
+    expose openssl.pc / libssl.pc / libcrypto.pc in <prefix>/lib/pkgconfig -- the
+    exact directory openssl.cmake registers into RV_DEPS_PKG_CONFIG_PATH. OpenSSL
+    3.x generates install-relative .pc files under the build tree's `exporters/`
+    subdir (their prefix points at the install dir, unlike the top-level src *.pc
+    which are marked "should never be installed"). Copy those, normalizing Windows
+    backslashes to forward slashes so pkg-config and FFmpeg's sh-based configure
+    read the paths correctly.
+
+    Windows-only: on Linux/macOS FFmpeg finds OpenSSL via the standard
+    -lssl/-lcrypto check_lib fallback, so their working builds are left untouched.
+    """
+    exporters_dir = os.path.join(SOURCE_DIR, "exporters")
+    dest_dir = os.path.join(OUTPUT_DIR, "lib", "pkgconfig")
+    pc_names = ["openssl.pc", "libssl.pc", "libcrypto.pc"]
+
+    if not os.path.isdir(exporters_dir):
+        print(f"WARNING: OpenSSL exporters dir not found ({exporters_dir}); skipping pkgconfig install")
+        return
+
+    os.makedirs(dest_dir, exist_ok=True)
+    for name in pc_names:
+        src_pc = os.path.join(exporters_dir, name)
+        if not os.path.exists(src_pc):
+            print(f"WARNING: {src_pc} not found; skipping")
+            continue
+        with open(src_pc, encoding="utf-8") as f:
+            content = f.read()
+        # pkg-config / FFmpeg's sh configure treat backslashes as escapes; the
+        # exporters .pc prefix is a Windows path (e.g. C:\...). Use forward slashes.
+        content = content.replace("\\", "/")
+        dest_pc = os.path.join(dest_dir, name)
+        with open(dest_pc, "w", encoding="utf-8") as f:
+            f.write(content)
+        print(f"Installed pkgconfig: {dest_pc}")
+
+
 def install() -> None:
     """
     Run the install step of the build. It puts all the files inside of the output directory and make them ready to be
@@ -239,6 +281,9 @@ def install() -> None:
 
     print(f"Executing {install_args} from {SOURCE_DIR}")
     subprocess.run(install_args, cwd=SOURCE_DIR).check_returncode()
+
+    if platform.system() == "Windows":
+        install_pkgconfig_files()
 
     patch_openssl_distribution()
     test_openssl_distribution()
