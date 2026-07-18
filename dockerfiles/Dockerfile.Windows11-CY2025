@@ -1,0 +1,178 @@
+# escape=`
+# ============================================================================
+# OpenRV (hiroshisaito/OpenRV-build) — クリーン Windows 11 ビルド環境
+#
+# 方針: "env-only" — このイメージはホストツールチェーンだけを構築する。
+#   OpenRV 本体も、プロプライエタリな BMD/AJA SDK もイメージには焼き込まない。
+#   ソースツリー(branch `dockerfiles-windows11-v4` = OpenRV v4.0.0 + VS2026/CY2025
+#   パッチ内包)を `docker run` 時にバインドマウントし、build-openrv.ps1 でビルドする。
+#
+# 検証済み構成 (このリポジトリの _build/CMakeCache.txt 実測と一致):
+#   生成器 "Visual Studio 18 2026" / CMake 4.2.3 / -A x64 / -T 無指定(生成器既定)
+#   RV_VFX_PLATFORM = CY2025
+#
+# ⚠ ライセンス: VS Build Tools EULA(公開イメージ共有禁止・既存VSライセンス前提)、
+#   Qt LGPLv3、BMD/AJA SDK EULA により、本イメージは公開レジストリへ push 不可。
+#   社内/プライベートレジストリ限定で運用すること。
+#
+# BUILD: docker build -m 2GB -f dockerfiles/Dockerfile.Windows11-CY2025 `
+#          -t openrv-buildenv:vs2026-cy2025 dockerfiles
+#   (ビルドコンテキストは dockerfiles/ ディレクトリ。COPY build-openrv.ps1 のため)
+#   ホスト前提: Docker Desktop(Pro/Enterprise) + Windows コンテナ切替、
+#   daemon.json に "storage-opts":["size=127GB"]、build メモリ -m 2GB。
+# ============================================================================
+
+# ltsc2022 = Windows 11 ホストでの安全な既定(process / Hyper-V 両分離に対応)。
+# ltsc2025 は Win11 24H2 (build 26100+) のみ。`latest` タグは未公開なので必ず pin。
+FROM mcr.microsoft.com/windows/servercore:ltsc2022
+
+SHELL ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue';"]
+
+# ---- 調整可能なバージョン (--build-arg で上書き) --------------------------
+# VS_CHANNEL: "18/stable"=VS2026(検証構成・既定) / "17/release"=VS2022(未検証・実験的)
+ARG VS_CHANNEL=18/stable
+ARG PYTHON_VERSION=3.11.9
+ARG CMAKE_VERSION=4.2.3
+ARG QT_VERSION=6.5.3
+ARG QT_ARCH=win64_msvc2019_64
+
+# ============================================================================
+# 1) 長パス有効化 (最初のファイル API 呼び出し前 = 早い層で設定)
+#    LongPathsEnabled はプロセス毎に初回ファイル API でキャッシュされるため
+#    早期に設定する。実ビルドは短ルート C:\rv / C:\rv\_build でも行う(多重防御)。
+# ============================================================================
+RUN reg add "HKLM\SYSTEM\CurrentControlSet\Control\FileSystem" /v LongPathsEnabled /t REG_DWORD /d 1 /f
+
+# ============================================================================
+# 2) Chocolatey (小物ツール用。VS Build Tools には使わない=コンテナ内で
+#    silent 失敗の前例があるため、VS は vs_buildtools.exe を直接実行する)
+# ============================================================================
+RUN [System.Net.ServicePointManager]::SecurityProtocol = 3072; `
+    iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+
+# ============================================================================
+# 3) Visual Studio Build Tools (C++)。1つの RUN で導入しブートストラッパを同層で削除。
+#    --norestart は必須(コンテナ内再起動は ERROR_TOO_MANY_OPEN_FILES を返す)。
+#    終了コード 3010 = "成功・要再起動" は握りつぶす。
+#    旧 Win10/8.1 SDK はコンテナに入らないので --remove する。
+#    -T 無指定(生成器既定は v180)。ただし CMake 依存は v180+MSVC 14.50、CPython は v143+MSVC 14.44 を
+#    使い分けるため、VC.14.50.18.0 と VC.14.44.17.14 の両コンポーネントを --add する(下記)。
+#    14.50 ピン(+14.51 一時無効化)と CPython の python.props v143 注入は build-openrv.ps1 が実行時に行う。
+# ============================================================================
+RUN $u = 'https://aka.ms/vs/{0}/vs_buildtools.exe' -f $env:VS_CHANNEL; `
+    Write-Host "Downloading VS Build Tools bootstrapper: $u"; `
+    Invoke-WebRequest -Uri $u -OutFile C:\vs_buildtools.exe; `
+    $p = Start-Process -FilePath C:\vs_buildtools.exe -Wait -PassThru -ArgumentList `
+      '--quiet','--wait','--norestart','--nocache', `
+      '--add','Microsoft.VisualStudio.Workload.VCTools', `
+      '--add','Microsoft.VisualStudio.Component.VC.Tools.x86.x64', `
+      '--add','Microsoft.VisualStudio.Component.VC.14.50.18.0.x86.x64', `
+      '--add','Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64', `
+      '--add','Microsoft.VisualStudio.Component.Windows11SDK.22621', `
+      '--add','Microsoft.VisualStudio.Component.VC.ATL', `
+      '--add','Microsoft.VisualStudio.Component.VC.ATLMFC', `
+      '--remove','Microsoft.VisualStudio.Component.Windows10SDK.10240', `
+      '--remove','Microsoft.VisualStudio.Component.Windows10SDK.10586', `
+      '--remove','Microsoft.VisualStudio.Component.Windows10SDK.14393', `
+      '--remove','Microsoft.VisualStudio.Component.Windows81SDK'; `
+    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { `
+      Write-Host "VS Build Tools install failed: exit $($p.ExitCode)"; `
+      Get-Content "$env:TEMP\dd_setup_*_errors.log" -ErrorAction SilentlyContinue; `
+      exit $p.ExitCode } ; `
+    Remove-Item C:\vs_buildtools.exe -Force
+
+# ============================================================================
+# 4) Python 3.11.9 (machine-scoped) + `python3.exe` 別名 (RV は python3 を要求)。
+#    meson / ninja / aqtinstall を pip で導入。dav1d は meson 1.11+ を要求するため
+#    pip の最新 meson を C:\Python311\Scripts に置き、PATH で優先させる。
+# ============================================================================
+RUN choco install -y python311 --version=$env:PYTHON_VERSION --params '/InstallDir:C:\Python311'; `
+    Copy-Item C:\Python311\python.exe C:\Python311\python3.exe -Force; `
+    C:\Python311\python.exe -m pip install --upgrade pip; `
+    C:\Python311\python.exe -m pip install meson ninja "aqtinstall==3.*"
+
+# ============================================================================
+# 5) Qt 6.5.3 (msvc2019_64) を aqtinstall でヘッドレス導入 (Qt アカウント不要)。
+#    win64_msvc2019_64 は VS2022/VS2026 でも正しい(MSVC ABI 互換)。
+#    モジュール集合は CI の windows_qt6_modules に合わせて適宜調整すること。
+# ============================================================================
+RUN C:\Python311\python.exe -m aqt install-qt --outputdir C:\Qt windows desktop $env:QT_VERSION $env:QT_ARCH `
+      --archives d3dcompiler_47 opengl32sw qtbase qtdeclarative qtsvg qttools qttranslations `
+      -m qt3d qt5compat qtactiveqt qtcharts qtconnectivity qtdatavis3d qtgrpc qthttpserver qtimageformats qtlanguageserver qtlocation qtlottie qtmultimedia qtnetworkauth qtpdf qtpositioning qtquick3d qtquick3dphysics qtquickeffectmaker qtquicktimeline qtremoteobjects qtscxml qtsensors qtserialbus qtserialport qtshadertools qtspeech qtvirtualkeyboard qtwebchannel qtwebengine qtwebsockets qtwebview
+# → Qt ルート: C:\Qt\6.5.3\msvc2019_64  (RV_DEPS_QT_LOCATION で参照)
+
+# ============================================================================
+# 6) CMake 4.2.3 / Strawberry Perl (OpenSSL ビルドは無いと FATAL_ERROR) /
+#    NASM / jom / Git for Windows (ネイティブ git 必須。MSYS2 git は clone を壊す) /
+#    sccache (Ninja 利用時のコンパイラキャッシュ用。VS 生成器では launcher は no-op)。
+# ============================================================================
+RUN choco install -y cmake --version=$env:CMAKE_VERSION --installargs 'ADD_CMAKE_TO_PATH=System'; `
+    choco install -y strawberryperl; `
+    choco install -y nasm; `
+    choco install -y jom; `
+    choco install -y sccache; `
+    choco install -y git --params '/GitAndUnixToolsOnPath:false'
+# git の長パスを system-wide で有効化 (260 文字制限の多重防御)
+RUN & 'C:\Program Files\Git\bin\git.exe' config --system core.longpaths true
+
+# ============================================================================
+# 7) Rust (MSVC ツールチェーン)。既定 rustup host は *-gnu (MinGW) で、MSVC で
+#    ビルドした OpenSSL .lib をリンクできず cryptography が失敗する。MSVC を強制。
+#    CARGO_HOME/RUSTUP_HOME を固定パスにしてユーザプロファイル依存を排除。
+# ============================================================================
+ENV CARGO_HOME=C:\rust\cargo
+ENV RUSTUP_HOME=C:\rust\rustup
+RUN Invoke-WebRequest https://win.rustup.rs/x86_64 -OutFile C:\rustup-init.exe; `
+    Start-Process -FilePath C:\rustup-init.exe -Wait -NoNewWindow -ArgumentList `
+      '-y','--default-host','x86_64-pc-windows-msvc','--default-toolchain','stable','--profile','minimal'; `
+    Remove-Item C:\rustup-init.exe -Force
+
+# ============================================================================
+# 8) MSYS2 — POSIX *ビルドグルー専用* (sh/make/flex/bison/nasm/patch/autotools/
+#    pkg-config)。これは MSVC ビルドであって MinGW ビルドではない。
+#    ヘッドレス展開 → pacman を2回(keyring/更新)→ 残留 msys-2.0.dll プロセス
+#    (gpg-agent/dirmngr)を必ず kill しないと RUN 層が永久ハングする。
+#    meson は pip 版を優先するため MSYS2 meson は入れない(mingw64 python 混入回避)。
+#    git も MSYS2 版は入れない(FIND_PROGRAM(GIT) が拾うと clone 失敗)。
+# ============================================================================
+RUN Invoke-WebRequest https://github.com/msys2/msys2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.sfx.exe -OutFile C:\msys2.exe; `
+    Start-Process -FilePath C:\msys2.exe -Wait -NoNewWindow -ArgumentList '-y','-oC:\'; `
+    Remove-Item C:\msys2.exe -Force
+# 注: bash -lc / taskkill の引数は **シングルクォート**にすること。ダブルクォートだと
+#     Docker→PowerShell の受け渡しで剥がれ、pacman が操作フラグを受け取れず無言で失敗する。
+RUN C:\msys64\usr\bin\bash -lc 'pacman --noconfirm -Syuu'; `
+    C:\msys64\usr\bin\bash -lc 'pacman --noconfirm -Syuu'; `
+    C:\msys64\usr\bin\bash -lc 'pacman --noconfirm -S --needed mingw-w64-x86_64-glew mingw-w64-x86_64-libarchive make autoconf automake libtool bison flex nasm p7zip patch unzip zip pkgconf'; `
+    taskkill /F /FI 'MODULES eq msys-2.0.dll' | Out-Null; `
+    if ((Test-Path 'C:\msys64\usr\bin\flex.exe') -and (Test-Path 'C:\msys64\usr\bin\bison.exe')) { Write-Host 'MSYS2 flex/bison OK'; exit 0 } else { Write-Host 'ERROR: MSYS2 flex/bison missing'; exit 1 }
+
+# ============================================================================
+# 9) ENV ブロック — git に存在しない「非永続フィックス」をイメージに焼き込む。
+#    これがクリーンマシンで素の cmake が失敗する原因の核心。
+# ============================================================================
+# (a) Rust MSVC ツールチェーン固定 (既定 -gnu だと cryptography リンク失敗)
+ENV RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc
+# (b) CMake 4.x ポリシーシム。古い ExternalProject の cmake_minimum_required(<3.5)
+#     を許容。必ず ENV で渡す(-D で渡すと Qt の cmake config を壊す)。
+ENV CMAKE_POLICY_VERSION_MINIMUM=3.5
+# (c) pip/distutils が MSBuild サブプロセス文脈から vcvarsall.bat を呼ぶのを回避
+ENV DISTUTILS_USE_SDK=1
+ENV MSSdk=1
+# (d) PATH 順序: Python311 を先頭(FIND_PROGRAM(python3) が MSYS2/mingw python を
+#     拾うのを防ぐ)→ MSYS2 usr/bin(flex/bison/sh/make/patch)→ mingw64/bin →
+#     rust → perl → cmake → git。git は build-openrv.ps1 が -DGIT_EXECUTABLE で固定。
+ENV PATH="C:\\Python311;C:\\Python311\\Scripts;C:\\msys64\\usr\\bin;C:\\msys64\\mingw64\\bin;C:\\rust\\cargo\\bin;C:\\Strawberry\\perl\\bin;C:\\Program Files\\CMake\\bin;C:\\Program Files\\Git\\bin;C:\\Program Files\\Git\\cmd;C:\\ProgramData\\chocolatey\\bin;C:\\Windows\\system32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0"
+
+# 既定のビルドパラメータ(docker run -e で上書き可)
+ENV RV_VFX_PLATFORM=CY2025
+ENV CMAKE_GENERATOR="Visual Studio 18 2026"
+
+# ============================================================================
+# 10) ヘルパースクリプトを配置。VsDevShell へ入り、非永続フィックスを適用して
+#     dependencies → main_executable → install を実行する(詳細は build-openrv.ps1)。
+# ============================================================================
+COPY build-openrv.ps1 C:\build-openrv.ps1
+
+WORKDIR C:\rv
+ENTRYPOINT ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass"]
+CMD ["-NoExit", "-Command", "Write-Host 'OpenRV build env (VS2026/CY2025). ソースを C:\\rv にマウントし: C:\\build-openrv.ps1 を実行' -ForegroundColor Cyan"]
