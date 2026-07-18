@@ -107,12 +107,13 @@ docker run --rm --cpu-count 6 --memory 48g `
   フォワードスラッシュに正規化する。生の `--prefix C:\out` だと install スクリプトが `\o` 等を
   不正エスケープと解釈して失敗するため)。
 
-> ⚠ **GUI/フルな実行検証はコンテナ不可**(GPU/OpenGL/ディスプレイ無し)。コンテナ内では
-> `rv.exe -version` は exit 0 で起動するが GUI サブシステムのため出力は出ない。コンテナの成果物は
-> install ツリーで、実行検証は実 GPU の QA 機で行う(PATH を System32 のみに絞っても同梱 DLL +
-> 標準 Windows だけで動くことを確認する)。
-> **旧 3.2.0 ビルドではこの方法で `rv.exe -version` → `3.2.0` を実機確認済み。v4.0.0 は本ブランチで
-> ビルド・実機検証中で、確認後に期待値 `4.0.0` を反映する。**
+> ⚠ **GUI/フルな実行検証(実際の再生・ACES2 表示等)はコンテナ不可**(GPU/OpenGL/ディスプレイ無し)。
+> コンテナ内では `rv.exe -version` は exit 0 で起動するが GUI サブシステムのため出力は出ない。実 GPU の
+> QA 機で行う。バージョン確認のみはホスト(表示あり)で `rv.exe -version` を実行すれば取得できる。
+> **v4.0.0 検証済み(2026-07): ホストで `rv.exe -version` → `4.0.0`。成果物 `rv.exe` = 13,124,608 bytes、
+> install ツリー 16,471 ファイル。FFmpeg 8(`avcodec-62.dll` 等)+ ProRes デコーダ内蔵、RV 自前の
+> OpenSSL 3.x(`libcrypto-3-x64.dll`/`libssl-3-x64.dll`)を同梱。** 実際の再生・ACES2 表示の UAT は
+> QA 機で別途実施すること。
 
 - イメージに焼いた `C:\build-openrv.ps1` を使うなら `-File C:\build-openrv.ps1`。
   マウントした最新版を使うなら `-File C:\src\dockerfiles\build-openrv.ps1`(上記)。
